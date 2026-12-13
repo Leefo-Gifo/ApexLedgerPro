@@ -459,13 +459,13 @@ ACCENT_RED_ORANGE = "#FF3B1F"
 ACCENT_ORANGE     = "#FF6A00"
 ACCENT_LIME       = "#D4E600"
 
-ACCENT_GREEN  = "#10B981"
-ACCENT_AMBER  = "#FF6A00"
-ACCENT_RED    = "#EF4444"
-ACCENT_BLUE   = "#3B82F6"
-ACCENT_SKY    = "#0EA5E9"
-ACCENT_VIOLET = "#7B2FF7"
-ACCENT_INDIGO = "#FFFFFF"
+ACCENT_GREEN  = "#34D399"
+ACCENT_AMBER  = "#FBBF24"
+ACCENT_RED    = "#F87171"
+ACCENT_BLUE   = "#60A5FA"
+ACCENT_SKY    = "#38BDF8"
+ACCENT_VIOLET = "#818CF8"
+ACCENT_INDIGO = "#F1F5F9"
 
 SVG_ICONS = {
     "dashboard": """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></svg>""",
@@ -556,14 +556,14 @@ class ThemeManager(QObject):
 
     DARK = {
         "mode": "dark",
-        "bg_deep":            "#080808",
-        "surface":            "rgba(40, 40, 40, 0.60)",
-        "card":               "rgba(40, 40, 40, 0.60)",
-        "card_alt":           "rgba(30, 30, 30, 0.65)",
-        "card_hover":         "rgba(50, 50, 50, 0.72)",
-        "border":             "rgba(255, 255, 255, 0.18)",
-        "border_specular":    "rgba(255, 255, 255, 0.28)",
-        "border_hover":       "rgba(255, 255, 255, 0.36)",
+        "bg_deep":            "#080A0F",
+        "surface":            "rgba(24, 28, 38, 0.64)",
+        "card":               "rgba(28, 32, 44, 0.62)",
+        "card_alt":           "rgba(22, 26, 36, 0.68)",
+        "card_hover":         "rgba(36, 42, 58, 0.74)",
+        "border":             "rgba(255, 255, 255, 0.10)",
+        "border_specular":    "rgba(255, 255, 255, 0.22)",
+        "border_hover":       "rgba(129, 140, 248, 0.32)",
         "divider":            "rgba(255, 255, 255, 0.10)",
 
         "accent":             "#FFFFFF",
@@ -584,8 +584,8 @@ class ThemeManager(QObject):
         "input_disabled_bg":  "rgba(15, 15, 15, 0.40)",
         "input_disabled_tx":  "#555555",
 
-        "text_primary":       "#FFFFFF",
-        "text_secondary":     "#A6A6B0",
+        "text_primary":       "#F1F5F9",
+        "text_secondary":     "#94A3B8",
         "text_muted":         "#8A8A93",
         "text_faint":         "#71717A",
         "text_dim":           "#A6A6B0",
@@ -790,12 +790,34 @@ def init_database():
                    SET total_payable = ROUND(total_payable, 2),
                        amount_paid = ROUND(amount_paid, 2),
                        balance_remaining = ROUND(balance_remaining, 2)""")
+    # Fix historical bill transactions that accidentally included prev_due in tenant_transactions.amount
+    cur.execute("""SELECT t.id, t.tenant_id,
+                          ROUND(MAX(0, COALESCE(b.base_rent,0) + COALESCE(b.elec_total,0) + COALESCE(b.water_total,0) - COALESCE(b.discount_total,0)), 2) AS net_comp,
+                          ROUND(MAX(0, COALESCE(b.total_payable,0) - COALESCE(b.prev_due,0)), 2) AS net_diff,
+                          t.amount
+                   FROM tenant_transactions t
+                   JOIN tenant_bills b ON t.linked_bill_id = b.id
+                   WHERE t.txn_type = 'bill' AND COALESCE(b.prev_due, 0) != 0""")
+    fixed_tids = set()
+    for txn_id, tid_fix, net_comp, net_diff, old_amt in cur.fetchall():
+        own_amt = net_comp if net_comp > 0.009 else net_diff
+        if abs(float(old_amt or 0.0) - own_amt) > 0.009:
+            cur.execute("UPDATE tenant_transactions SET amount=? WHERE id=?", (own_amt, txn_id))
+            fixed_tids.add(tid_fix)
+    cur.execute("SELECT DISTINCT tenant_id FROM tenant_bills WHERE COALESCE(prev_due, 0) != 0")
+    for (tid_prev,) in cur.fetchall():
+        fixed_tids.add(tid_prev)
     cur.execute("""UPDATE tenant_bills
                    SET settled_status='closed', payment_status='Paid', balance_remaining=0
                    WHERE (ROUND(balance_remaining, 2) <= 0.009 OR (ROUND(amount_paid, 2) >= ROUND(total_payable, 2) AND total_payable > 0))
                      AND settled_status NOT IN ('closed', 'closed_manual')""")
     cur.execute("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('schema_version', ?)", (str(SCHEMA_VERSION),))
     conn.commit(); conn.close()
+    for tid_fix in fixed_tids:
+        try:
+            recompute_tenant_from_transactions(tid_fix, regen_pdfs=False)
+        except Exception as e:
+            log.error(f"Startup prev_due reconciliation failed for tenant {tid_fix}: {e}")
 
 
 DEBIT_TYPES  = {"bill", "damage_charge", "other_debit"}
@@ -2479,14 +2501,20 @@ def generate_monthly_summary_pdf(target_path, user_id, month_str):
     S = _pdf_styles()
     conn = sqlite3.connect(get_db_path())
     cur = conn.cursor()
-    cur.execute("""SELECT t.name, p.name, b.total_payable, b.amount_paid, b.balance_remaining, b.settled_status
+    cur.execute("""SELECT t.name, p.name,
+                          CASE
+                              WHEN ROUND(MAX(0, COALESCE(b.base_rent,0)+COALESCE(b.elec_total,0)+COALESCE(b.water_total,0)-COALESCE(b.discount_total,0)), 2) > 0.009
+                              THEN ROUND(MAX(0, COALESCE(b.base_rent,0)+COALESCE(b.elec_total,0)+COALESCE(b.water_total,0)-COALESCE(b.discount_total,0)), 2)
+                              ELSE ROUND(MAX(0, COALESCE(b.total_payable,0)-COALESCE(b.prev_due,0)), 2)
+                          END AS own_billed,
+                          b.amount_paid, b.balance_remaining, b.settled_status
                    FROM tenant_bills b JOIN tenants t ON b.tenant_id = t.id
                    JOIN properties p ON t.property_id = p.id
                    WHERE b.user_id=? AND b.billing_month=? ORDER BY t.name""", (user_id, month_str))
     rows = cur.fetchall(); conn.close()
-    total_billed = sum(r[2] or 0 for r in rows)
-    total_paid = sum(r[3] or 0 for r in rows)
-    total_out = sum(r[4] or 0 for r in rows)
+    total_billed = round(sum(r[2] or 0 for r in rows), 2)
+    total_paid = round(sum(r[3] or 0 for r in rows), 2)
+    total_out = round(sum(r[4] or 0 for r in rows), 2)
 
     doc = SimpleDocTemplate(target_path, pagesize=letter,
                             rightMargin=44, leftMargin=44, topMargin=44, bottomMargin=44)
@@ -3402,10 +3430,10 @@ class UtilityMetricsBarChart(QWidget):
         rect = QRectF(self.rect()).adjusted(1, 1, -1, -1)
 
         # Frosted glass container frame
-        p.setBrush(QColor(40, 40, 40, 150))
+        p.setBrush(QColor(28, 32, 44, 158))
         border_grad = QLinearGradient(0, 0, 0, rect.height())
-        border_grad.setColorAt(0.0, QColor(255, 255, 255, 45))
-        border_grad.setColorAt(1.0, QColor(255, 255, 255, 12))
+        border_grad.setColorAt(0.0, QColor(255, 255, 255, 38))
+        border_grad.setColorAt(1.0, QColor(255, 255, 255, 10))
         p.setPen(QPen(QBrush(border_grad), 1))
         p.drawRoundedRect(rect, RADIUS_CARD, RADIUS_CARD)
 
@@ -3419,19 +3447,17 @@ class UtilityMetricsBarChart(QWidget):
         stroke_w = 13.0
 
         # Background track for ring
-        track_pen = QPen(QColor(255, 255, 255, 20), stroke_w)
+        track_pen = QPen(QColor(255, 255, 255, 18), stroke_w)
         track_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         p.setPen(track_pen)
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawArc(ring_rect.adjusted(stroke_w / 2, stroke_w / 2, -stroke_w / 2, -stroke_w / 2), 0, 360 * 16)
 
-        # Multi-stop Gradient Stroke: Purple -> Magenta -> Red -> Orange -> Yellow-Lime
+        # Calm Indigo -> Sky -> Emerald gradient stroke
         ring_grad = QLinearGradient(ring_rect.topLeft(), ring_rect.bottomRight())
-        ring_grad.setColorAt(0.00, QColor("#7B2FF7"))   # Purple
-        ring_grad.setColorAt(0.25, QColor("#C2185B"))   # Magenta
-        ring_grad.setColorAt(0.50, QColor("#FF3B1F"))   # Red-Orange
-        ring_grad.setColorAt(0.75, QColor("#FF6A00"))   # Orange
-        ring_grad.setColorAt(1.00, QColor("#D4E600"))   # Yellow-Lime
+        ring_grad.setColorAt(0.00, QColor("#818CF8"))
+        ring_grad.setColorAt(0.50, QColor("#38BDF8"))
+        ring_grad.setColorAt(1.00, QColor("#34D399"))
 
         span_angle = max(int((pct / 100.0) * 360 * 16), 16 if pct > 0 else 0)
         if span_angle > 360 * 16:
@@ -3507,20 +3533,20 @@ class UtilityMetricsBarChart(QWidget):
             r1 = QRectF(cx - bw - 2, pad_y + ch - bh, bw, max(bh, 2.0))
             r2 = QRectF(cx + 2, pad_y + ch - ch_, bw, max(ch_, 2.0))
 
-            # Billed bar: Purple to Magenta vertical gradient
+            # Billed bar: Soft Indigo to Sky vertical gradient
             g1 = QLinearGradient(r1.left(), r1.top(), r1.left(), r1.bottom())
-            g1.setColorAt(0.0, QColor("#C2185B"))
-            g1.setColorAt(1.0, QColor("#7B2FF7"))
+            g1.setColorAt(0.0, QColor("#818CF8"))
+            g1.setColorAt(1.0, QColor("#6366F1"))
             p.setBrush(g1)
             p.setPen(Qt.PenStyle.NoPen)
-            p.drawRoundedRect(r1, 3, 3)
+            p.drawRoundedRect(r1, 4, 4)
 
-            # Collected bar: Red-Orange to Yellow-Lime vertical gradient
+            # Collected bar: Calm Emerald to Teal vertical gradient
             g2 = QLinearGradient(r2.left(), r2.top(), r2.left(), r2.bottom())
-            g2.setColorAt(0.0, QColor("#D4E600"))
-            g2.setColorAt(1.0, QColor("#FF3B1F"))
+            g2.setColorAt(0.0, QColor("#34D399"))
+            g2.setColorAt(1.0, QColor("#10B981"))
             p.setBrush(g2)
-            p.drawRoundedRect(r2, 3, 3)
+            p.drawRoundedRect(r2, 4, 4)
 
             # Month label
             p.setPen(QColor("#A0A0A0"))
@@ -7281,7 +7307,7 @@ class BillingEntrySubPage(QWidget):
                 discounts += float(self.in_dw.text() or 0)
                 discounts += float(self.in_dm.text() or 0)
             discounts += float(self.in_general.text() or 0)
-            total = round(rent + self.elec_total + self.water_total - discounts + self.running_balance, 2)
+            total = round(max(0.0, rent + self.elec_total + self.water_total - discounts + self.running_balance), 2)
             self.lbl_grand.setText(f"TOTAL BILL: {fmt_money(total)}")
             return total, discounts
         except ValueError:
@@ -7311,6 +7337,7 @@ class BillingEntrySubPage(QWidget):
 
         grand_total, discounts = self.recalc()
         base_rent = float(self.in_rent.text() or 0)
+        current_charges = round(max(0.0, base_rent + self.elec_total + self.water_total - discounts), 2)
         guests = int(float(self.in_guests.text() or 0)) if is_common else 0
 
         eprev = float(self.in_eprev.text() or 0); epres = float(self.in_epres.text() or 0)
@@ -7347,7 +7374,7 @@ class BillingEntrySubPage(QWidget):
             (self.controller.current_session_id, tid, b_month, b_date, base_rent,
              eprev, epres, eunits, erate, self.elec_total,
              wprev, wpres, wunits, wrate, self.water_total,
-             discounts, self.running_balance, grand_total, grand_total,
+             discounts, self.running_balance, grand_total, current_charges,
              self.in_reason.text().strip(), guests,
              0, total_persons_snapshot,
              common_note_val, water_note_val))
@@ -7357,9 +7384,13 @@ class BillingEntrySubPage(QWidget):
             (user_id, tenant_id, property_id, txn_date, txn_type, description, amount, linked_bill_id)
             VALUES (?, ?, ?, ?, 'bill', ?, ?, ?)""",
             (self.controller.current_session_id, tid, info["property_id"],
-             b_date, f"Bill for {b_month}", grand_total, bill_id))
+             b_date, f"Bill for {b_month}", current_charges, bill_id))
         conn.commit()
         conn.close()
+        try:
+            recompute_tenant_from_transactions(tid, regen_pdfs=False)
+        except Exception as e:
+            log.error(f"Post-bill recompute failed for tenant {tid}: {e}")
 
         if is_common:
             try:
@@ -7651,7 +7682,7 @@ def regenerate_paid_bill_pdfs(bill_id):
             log.error(f"Water ledger bill-note refresh failed for bill {bill_id}: {e}")
 
 
-def recompute_tenant_from_transactions(tenant_id):
+def recompute_tenant_from_transactions(tenant_id, regen_pdfs=True):
     conn = sqlite3.connect(get_db_path())
     cur = conn.cursor()
 
@@ -7664,12 +7695,25 @@ def recompute_tenant_from_transactions(tenant_id):
         conn.close(); return
     uid, t_name, t_uid, p_name, p_addr = row
 
-    cur.execute("""UPDATE tenant_bills
-                   SET amount_paid = 0,
-                       balance_remaining = CASE WHEN settled_status = 'closed_manual' THEN 0 ELSE total_payable END,
-                       payment_status = CASE WHEN settled_status = 'closed_manual' THEN 'Paid' ELSE 'Unpaid' END,
-                       settled_status = CASE WHEN settled_status = 'closed_manual' THEN 'closed_manual' ELSE 'unpaid' END
+    cur.execute("""SELECT id, base_rent, elec_total, water_total, discount_total,
+                          prev_due, total_payable, settled_status
+                   FROM tenant_bills
                    WHERE tenant_id=?""", (tenant_id,))
+    own_charge_map = {}
+    for bid_r, b_rent, e_tot, w_tot, d_tot, p_due, tot_pay, s_stat in cur.fetchall():
+        net_comp = round(max(0.0, float(b_rent or 0.0) + float(e_tot or 0.0) + float(w_tot or 0.0) - float(d_tot or 0.0)), 2)
+        own_c = net_comp if net_comp > 0.009 else round(max(0.0, float(tot_pay or 0.0) - float(p_due or 0.0)), 2)
+        own_charge_map[bid_r] = own_c
+        if s_stat == "closed_manual":
+            cur.execute("""UPDATE tenant_bills
+                           SET amount_paid=0, balance_remaining=0,
+                               payment_status='Paid', settled_status='closed_manual'
+                           WHERE id=?""", (bid_r,))
+        else:
+            cur.execute("""UPDATE tenant_bills
+                           SET amount_paid=0, balance_remaining=?,
+                               payment_status='Unpaid', settled_status='unpaid'
+                           WHERE id=?""", (own_c, bid_r))
 
     cur.execute("""SELECT linked_bill_id, COALESCE(SUM(amount),0)
                    FROM tenant_transactions
@@ -7678,15 +7722,18 @@ def recompute_tenant_from_transactions(tenant_id):
                    GROUP BY linked_bill_id""", (tenant_id,))
     linked_payments = dict(cur.fetchall())
 
+    excess_linked_pool = 0.0
     for bill_id, paid_amt in linked_payments.items():
         cur.execute("SELECT total_payable, settled_status FROM tenant_bills WHERE id=?", (bill_id,))
         b = cur.fetchone()
         if not b: continue
         total, current_status = b
-        total = round(float(total or 0.0), 2)
+        bill_cap = own_charge_map.get(bill_id, round(float(total or 0.0), 2))
         paid_amt = round(float(paid_amt or 0.0), 2)
-        new_paid = min(paid_amt, total)
-        new_bal = round(max(0.0, total - new_paid), 2)
+        new_paid = min(paid_amt, bill_cap)
+        if paid_amt > bill_cap + 0.009:
+            excess_linked_pool = round(excess_linked_pool + (paid_amt - bill_cap), 2)
+        new_bal = round(max(0.0, bill_cap - new_paid), 2)
         if new_bal <= 0.009:
             new_bal = 0.0
             new_status = "Paid"
@@ -7706,35 +7753,38 @@ def recompute_tenant_from_transactions(tenant_id):
                    FROM tenant_transactions
                    WHERE tenant_id=? AND txn_type IN ('payment','advance')
                      AND linked_bill_id IS NULL""", (tenant_id,))
-    unlinked_pool = cur.fetchone()[0] or 0.0
-    if unlinked_pool > 0.001:
-        cur.execute("""SELECT id, total_payable, amount_paid, settled_status
+    unlinked_pool = round(float(cur.fetchone()[0] or 0.0) + excess_linked_pool, 2)
+    unlinked_updated_bills = set()
+    if unlinked_pool > 0.009:
+        cur.execute("""SELECT id, amount_paid, settled_status
                        FROM tenant_bills
-                       WHERE tenant_id=? AND balance_remaining > 0.001
+                       WHERE tenant_id=? AND balance_remaining > 0.009
                          AND settled_status NOT IN ('closed', 'closed_manual')
                        ORDER BY bill_date ASC, id ASC""", (tenant_id,))
-        for bid, total, already, current_status in cur.fetchall():
-            if unlinked_pool <= 0.001: break
-            need = float(total) - float(already or 0.0)
-            if need <= 0.001: continue
-            take = min(unlinked_pool, need)
-            new_paid = float(already or 0.0) + take
-            new_bal = max(0.0, float(total) - new_paid)
-            if new_bal <= 0.001:
+        for bid, already, current_status in cur.fetchall():
+            if unlinked_pool <= 0.009: break
+            bill_cap = own_charge_map.get(bid, 0.0)
+            need = round(bill_cap - float(already or 0.0), 2)
+            if need <= 0.009: continue
+            take = round(min(unlinked_pool, need), 2)
+            new_paid = round(float(already or 0.0) + take, 2)
+            new_bal = round(max(0.0, bill_cap - new_paid), 2)
+            if new_bal <= 0.009:
                 new_bal = 0.0
                 new_status = "Paid"
                 settled = current_status if current_status == "closed_manual" else "closed"
             else:
-                new_status = "Partial" if new_paid > 0.001 else "Unpaid"
+                new_status = "Partial" if new_paid > 0.009 else "Unpaid"
                 settled = current_status if current_status == "closed_manual" else (
-                    "partial" if new_paid > 0.001 else "unpaid"
+                    "partial" if new_paid > 0.009 else "unpaid"
                 )
             cur.execute("""UPDATE tenant_bills
                            SET amount_paid=?, balance_remaining=?,
                                payment_status=?, settled_status=?
                            WHERE id=?""",
                         (new_paid, new_bal, new_status, settled, bid))
-            unlinked_pool -= take
+            unlinked_pool = round(unlinked_pool - take, 2)
+            unlinked_updated_bills.add(bid)
 
     conn.commit()
 
@@ -7742,8 +7792,11 @@ def recompute_tenant_from_transactions(tenant_id):
                    FROM tenant_transactions
                    WHERE tenant_id=? AND linked_bill_id IS NOT NULL
                      AND txn_type IN ('payment','advance')""", (tenant_id,))
-    affected_bills = [r[0] for r in cur.fetchall()]
+    affected_bills = list(dict.fromkeys([r[0] for r in cur.fetchall()] + sorted(unlinked_updated_bills)))
     conn.close()
+
+    if not regen_pdfs:
+        return
 
     try:
         rebuild_tenant_ledger(uid, tenant_id)
@@ -8613,7 +8666,8 @@ class EditBillDialog(GlassDialog):
             QMessageBox.warning(self, "Validation", "Base rent must be greater than zero."); return
 
         eunits = max(0.0, epres - eprev)
-        etotal = eunits * erate
+        etotal = round(eunits * erate, 2)
+        current_charges = round(max(0.0, rent + etotal + wtotal - discount), 2)
         grand_total = round(max(0.0, rent + etotal + wtotal - discount + prev_due), 2)
 
         new_b_month = f"{self.combo_month.currentText()} {self.combo_year.currentText()}"
@@ -8644,7 +8698,7 @@ class EditBillDialog(GlassDialog):
         cur.execute("""UPDATE tenant_transactions SET
             txn_date=?, description=?, amount=?
             WHERE linked_bill_id=? AND txn_type='bill'""",
-            (new_b_date, f"Bill for {new_b_month}", grand_total, self.bill_id))
+            (new_b_date, f"Bill for {new_b_month}", current_charges, self.bill_id))
         conn.commit()
         conn.close()
 
@@ -11519,27 +11573,30 @@ class DashboardCard(QWidget):
         conn = sqlite3.connect(get_db_path())
         cur = conn.cursor()
 
-        cur.execute("SELECT COALESCE(SUM(total_payable),0) FROM tenant_bills WHERE user_id=?", (uid,))
-        total_billed = cur.fetchone()[0] or 0.0
-        cur.execute("SELECT COALESCE(SUM(amount_paid),0) FROM tenant_bills WHERE user_id=?", (uid,))
-        total_paid = cur.fetchone()[0] or 0.0
-        cur.execute("SELECT COALESCE(SUM(balance_remaining),0) FROM tenant_bills WHERE user_id=? AND balance_remaining > 0.001 AND payment_status != 'Paid' AND settled_status NOT IN ('closed', 'closed_manual', 'settled', 'settled_deposit')", (uid,))
-        total_out = cur.fetchone()[0] or 0.0
+        cur.execute("SELECT COALESCE(SUM(amount),0) FROM tenant_transactions WHERE user_id=? AND txn_type='bill'", (uid,))
+        total_billed = round(cur.fetchone()[0] or 0.0, 2)
+        cur.execute("SELECT COALESCE(SUM(amount),0) FROM tenant_transactions WHERE user_id=? AND txn_type IN ('payment','advance')", (uid,))
+        total_paid = round(cur.fetchone()[0] or 0.0, 2)
         cur.execute("SELECT COALESCE(SUM(security_deposit),0) FROM tenants WHERE user_id=? AND is_active=1", (uid,))
         deposits = cur.fetchone()[0] or 0.0
-        cur.execute("SELECT COUNT(*) FROM tenant_bills WHERE user_id=? AND balance_remaining > 0.001 AND payment_status != 'Paid' AND settled_status NOT IN ('closed', 'closed_manual', 'settled', 'settled_deposit')", (uid,))
+        cur.execute("SELECT COUNT(*) FROM tenant_bills WHERE user_id=? AND balance_remaining > 0.009 AND payment_status != 'Paid' AND settled_status NOT IN ('closed', 'closed_manual', 'settled', 'settled_deposit')", (uid,))
         unpaid_count = cur.fetchone()[0] or 0
         cur.execute("SELECT COUNT(*) FROM tenants WHERE user_id=? AND is_active=1", (uid,))
         active_tenants = cur.fetchone()[0] or 0
         cur.execute("SELECT COUNT(*) FROM properties WHERE user_id=?", (uid,))
         prop_count = cur.fetchone()[0] or 0
 
+        total_out = 0.0
         advance_credit = 0.0
-        cur.execute("SELECT id FROM tenants WHERE user_id=? AND is_active=1", (uid,))
-        for (tid,) in cur.fetchall():
+        cur.execute("SELECT id, is_active FROM tenants WHERE user_id=?", (uid,))
+        for tid, is_act in cur.fetchall():
             b = get_tenant_balance(tid)
-            if b < 0:
+            if b > 0.009:
+                total_out += b
+            elif b < -0.009 and is_act:
                 advance_credit += -b
+        total_out = round(total_out, 2)
+        advance_credit = round(advance_credit, 2)
 
         months, billed_series, collected_series = [], [], []
         now = QDate.currentDate()
@@ -11547,10 +11604,16 @@ class DashboardCard(QWidget):
             d = now.addMonths(-i)
             months.append(d.toString("MMM").upper())
             m_str = d.toString("MMM yyyy")
-            cur.execute("SELECT COALESCE(SUM(total_payable),0) FROM tenant_bills WHERE user_id=? AND billing_month=?", (uid, m_str))
-            billed_series.append(cur.fetchone()[0] or 0.0)
+            cur.execute("""SELECT COALESCE(SUM(
+                               CASE
+                                   WHEN ROUND(MAX(0, COALESCE(base_rent,0)+COALESCE(elec_total,0)+COALESCE(water_total,0)-COALESCE(discount_total,0)), 2) > 0.009
+                                   THEN ROUND(MAX(0, COALESCE(base_rent,0)+COALESCE(elec_total,0)+COALESCE(water_total,0)-COALESCE(discount_total,0)), 2)
+                                   ELSE ROUND(MAX(0, total_payable - COALESCE(prev_due,0)), 2)
+                               END
+                           ), 0) FROM tenant_bills WHERE user_id=? AND billing_month=?""", (uid, m_str))
+            billed_series.append(round(cur.fetchone()[0] or 0.0, 2))
             cur.execute("SELECT COALESCE(SUM(amount_paid),0) FROM tenant_bills WHERE user_id=? AND billing_month=?", (uid, m_str))
-            collected_series.append(cur.fetchone()[0] or 0.0)
+            collected_series.append(round(cur.fetchone()[0] or 0.0, 2))
 
         cur.execute("""SELECT b.id, t.name, p.name, b.billing_month, b.balance_remaining, b.bill_date
                        FROM tenant_bills b JOIN tenants t ON b.tenant_id = t.id
@@ -11645,17 +11708,40 @@ class DashboardCard(QWidget):
         self.reports_page.setGeometry(0, h * 7, w, h)
         self.reel.move(0, -self._current_reel_index * h)
 
+    def _fade_in_page(self, widget, duration=320):
+        try:
+            eff = QGraphicsOpacityEffect(widget)
+            eff.setOpacity(0.0)
+            widget.setGraphicsEffect(eff)
+            fade = QPropertyAnimation(eff, b"opacity", widget)
+            fade.setDuration(duration)
+            fade.setStartValue(0.0)
+            fade.setEndValue(1.0)
+            fade.setEasingCurve(QEasingCurve.Type.OutCubic)
+            fade.finished.connect(lambda: widget.setGraphicsEffect(None))
+            fade.start()
+            self._page_fade_anim = fade
+        except Exception:
+            pass
+
     def animate_reel_slide(self, idx):
         self._current_reel_index = idx
         target_y = -idx * self.viewport.height()
         anim = QPropertyAnimation(self.reel, b"pos")
-        anim.setDuration(400)
-        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        anim.setDuration(460)
+        anim.setEasingCurve(QEasingCurve.Type.OutQuart)
         anim.setStartValue(self.reel.pos())
         anim.setEndValue(QPoint(0, target_y))
         anim.start()
         self._slide_anim = anim
         self._sync_nav_active()
+
+        pages = [
+            self.home, self.owner_page, self.props_page, self.tenants_page,
+            self.water_page, self.billing_page, self.records_page, self.reports_page,
+        ]
+        if 0 <= idx < len(pages):
+            self._fade_in_page(pages[idx], duration=340)
 
         if idx == 0 and self.controller.current_session_id is not None:
             QTimer.singleShot(50, self.refresh_live_metrics)
@@ -11835,29 +11921,27 @@ class PremiumMainWindow(QWidget):
         pix = QPixmap(w, h)
         p = QPainter(pix)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.fillRect(QRect(0, 0, w, h), QColor("#050505"))
+        p.fillRect(QRect(0, 0, w, h), QColor("#080A0F"))
         diag = math.hypot(float(w), float(h))
 
-        g1 = QRadialGradient(QPointF(w * 0.28, h * 0.40), diag * 0.52)
-        g1.setColorAt(0.00, QColor(123, 47, 247, 110))
-        g1.setColorAt(0.38, QColor(194, 24, 91, 75))
-        g1.setColorAt(0.72, QColor(255, 59, 31, 35))
-        g1.setColorAt(1.00, QColor(255, 59, 31, 0))
+        g1 = QRadialGradient(QPointF(w * 0.18, h * 0.22), diag * 0.55)
+        g1.setColorAt(0.00, QColor(99, 102, 241, 48))
+        g1.setColorAt(0.55, QColor(99, 102, 241, 16))
+        g1.setColorAt(1.00, QColor(99, 102, 241, 0))
         p.setBrush(g1)
         p.setPen(Qt.PenStyle.NoPen)
         p.drawRect(QRect(0, 0, w, h))
 
-        g2 = QRadialGradient(QPointF(w * 0.65, h * 0.75), diag * 0.48)
-        g2.setColorAt(0.00, QColor(255, 59, 31, 95))
-        g2.setColorAt(0.45, QColor(194, 24, 91, 55))
-        g2.setColorAt(1.00, QColor(123, 47, 247, 0))
+        g2 = QRadialGradient(QPointF(w * 0.82, h * 0.78), diag * 0.52)
+        g2.setColorAt(0.00, QColor(56, 189, 248, 36))
+        g2.setColorAt(0.55, QColor(56, 189, 248, 12))
+        g2.setColorAt(1.00, QColor(56, 189, 248, 0))
         p.setBrush(g2)
         p.drawRect(QRect(0, 0, w, h))
 
-        g3 = QRadialGradient(QPointF(w * 0.88, h * 0.12), diag * 0.38)
-        g3.setColorAt(0.00, QColor(212, 230, 0, 85))
-        g3.setColorAt(0.40, QColor(255, 106, 0, 30))
-        g3.setColorAt(1.00, QColor(212, 230, 0, 0))
+        g3 = QRadialGradient(QPointF(w * 0.50, h * 0.08), diag * 0.40)
+        g3.setColorAt(0.00, QColor(148, 163, 184, 20))
+        g3.setColorAt(1.00, QColor(148, 163, 184, 0))
         p.setBrush(g3)
         p.drawRect(QRect(0, 0, w, h))
         p.end()

@@ -911,7 +911,6 @@ def get_bill_dir(user_id, address, property_name, tenant_name, tenant_uid, year,
         "Generated": "Generated Bill",
         "Paid": "Paid Receipts",
         "Receipts": "Paid Receipts",
-        "Unpaid": "Unpaid Bills",
         "Final": "Final Settlement",
     }
     sub_folder = sub_map.get(kind, kind)
@@ -2283,8 +2282,10 @@ def generate_receipt_pdfs(target_dir, data):
     pamt_int = int(round(float(data.get("amount", 0.0))))
     amt_tag = f"_Rs{pamt_int}" if pamt_int > 0 else ""
     date_tag = f"_{pdate_clean}" if pdate_clean else ""
-    cust = os.path.join(target_dir, f"Receipt_{tag}{date_tag}{amt_tag}_Customer.pdf")
-    own = os.path.join(target_dir, f"Receipt_{tag}{date_tag}{amt_tag}_Owner.pdf")
+    bill_id_val = data.get("linked_bill_id")
+    bill_tag = f"_INV{int(bill_id_val):05d}" if bill_id_val else ""
+    cust = os.path.join(target_dir, f"Receipt_{tag}{bill_tag}{date_tag}{amt_tag}_Customer.pdf")
+    own = os.path.join(target_dir, f"Receipt_{tag}{bill_tag}{date_tag}{amt_tag}_Owner.pdf")
     S = _pdf_styles()
 
     bill_total = data.get("linked_bill_amount") or 0.0
@@ -2308,8 +2309,13 @@ def generate_receipt_pdfs(target_dir, data):
     story.append(Spacer(1, 16))
 
     sub = None
-    if data.get("linked_bill_month"):
-        sub = f"Against bill: {data['linked_bill_month']}"
+    linked_bill_label = data.get("linked_bill_month") or ""
+    if linked_bill_label and bill_id_val:
+        linked_bill_label = f"{linked_bill_label} (INV-{int(bill_id_val):05d})"
+    elif bill_id_val:
+        linked_bill_label = f"INV-{int(bill_id_val):05d}"
+    if linked_bill_label:
+        sub = f"Against bill: {linked_bill_label}"
     cust_items = [
         ["Amount Received", _pdf_money(amount_paid), sub],
     ]
@@ -2360,7 +2366,7 @@ def generate_receipt_pdfs(target_dir, data):
         ["Amount Received", "—", _pdf_money(amount_paid), method_line],
     ]
     if data.get("linked_bill_month"):
-        own_items.append(["Against Bill", "—", data['linked_bill_month'], ""])
+        own_items.append(["Against Bill", "—", linked_bill_label or data['linked_bill_month'], ""])
         own_items.append(["Bill Total", "—", _pdf_money(bill_total), ""])
         own_items.append(["This Payment", "—", _pdf_money(amount_paid), ""])
         own_items.append(["Remaining Due", "—", _pdf_money(bill_remaining), ""])
@@ -7430,9 +7436,6 @@ class BillingEntrySubPage(QWidget):
         gen_bill_dir = get_bill_dir(self.controller.current_session_id, info["address"],
                                     info["prop_name"], info["name"], info["uid"],
                                     year_str, b_month, "Generated")
-        unpaid_bill_dir = get_bill_dir(self.controller.current_session_id, info["address"],
-                                       info["prop_name"], info["name"], info["uid"],
-                                       year_str, b_month, "Unpaid")
 
         payload = {
             "bill_id": bill_id, "owner_name": owner_name_full, "owner_phone": owner_phone,
@@ -7460,12 +7463,11 @@ class BillingEntrySubPage(QWidget):
             return ("ledger", ledger_path)
 
         def task_bill_pdfs():
-            generate_bill_pdfs(gen_bill_dir, payload, is_paid=False)
-            cust, own_ = generate_bill_pdfs(unpaid_bill_dir, payload, is_paid=False)
+            cust, own_ = generate_bill_pdfs(gen_bill_dir, payload, is_paid=False)
             return ("pdf_bill", (cust, own_))
 
         self.worker = FileGenerator([task_ledger, task_bill_pdfs])
-        self.worker.finished_ok.connect(lambda results: self._on_gen_done(results, unpaid_bill_dir, info))
+        self.worker.finished_ok.connect(lambda results: self._on_gen_done(results, gen_bill_dir, info))
         self.worker.failed.connect(self._on_gen_failed)
         self.worker.start()
 
@@ -7651,8 +7653,8 @@ def regenerate_paid_bill_pdfs(bill_id):
     pay_date = payments[-1]["date"] if payments else None
 
     year_str = b_date.split("-")[0]
-    unpaid_dir = get_bill_dir(uid, p_addr, p_name, t_name, t_uid, year_str, b_month, "Unpaid")
     paid_dir = get_bill_dir(uid, p_addr, p_name, t_name, t_uid, year_str, b_month, "Paid")
+    legacy_unpaid_dir = os.path.join(os.path.dirname(paid_dir), "Unpaid Bills")
 
     payload = {
         "bill_id": bill_id, "owner_name": owner_name or "Property Administrator",
@@ -7677,30 +7679,26 @@ def regenerate_paid_bill_pdfs(bill_id):
         "water_note": water_note or "",
     }
 
-    # If remaining balance <= 0, clear Unpaid Bills and generate Paid Bill in Paid Receipts
+    # Clean up any legacy Unpaid Bills folder if it exists
+    if os.path.isdir(legacy_unpaid_dir):
+        for fname in os.listdir(legacy_unpaid_dir):
+            if fname.endswith(".pdf"):
+                try: os.remove(os.path.join(legacy_unpaid_dir, fname))
+                except Exception: pass
+        try:
+            if not os.listdir(legacy_unpaid_dir):
+                os.rmdir(legacy_unpaid_dir)
+        except Exception: pass
+
+    # If remaining balance <= 0, generate Paid Bill in Paid Receipts
     if (balance_remaining or 0) <= 0.001:
-        if os.path.isdir(unpaid_dir):
-            for fname in os.listdir(unpaid_dir):
-                if fname.endswith(".pdf"):
-                    try: os.remove(os.path.join(unpaid_dir, fname))
-                    except Exception: pass
-            try:
-                if not os.listdir(unpaid_dir):
-                    os.rmdir(unpaid_dir)
-            except Exception: pass
         ensure_dir(paid_dir)
         try:
             generate_bill_pdfs(paid_dir, payload, is_paid=True)
         except Exception as e:
             log.error(f"Paid bill PDF generation failed: {e}")
     else:
-        # If partial payment made and there is remaining due, update Unpaid Bills with remaining balance
-        ensure_dir(unpaid_dir)
-        try:
-            generate_bill_pdfs(unpaid_dir, payload, is_paid=False)
-        except Exception as e:
-            log.error(f"Unpaid remaining bill PDF failed: {e}")
-
+        # Generated Bill stays immutable; split/partial payments are saved as separate PDFs in Paid Receipts
         try:
             if (w_meter or "Common") != "Individual" and (water_note or "").strip():
                 update_single_water_sheet_guests(
@@ -7870,7 +7868,7 @@ def recompute_tenant_from_transactions(tenant_id, regen_pdfs=True):
 
 def delete_bill_pdfs(user_id, address, property_name, tenant_name, tenant_uid, year_str, b_month):
     """Removes all generated and unpaid bill PDFs for a specific bill and prunes empty folders."""
-    for kind in ["Generated", "Unpaid", "Paid"]:
+    for kind in ["Generated", "Paid"]:
         dir_path = get_bill_dir(user_id, address, property_name, tenant_name, tenant_uid, year_str, b_month, kind)
         if os.path.isdir(dir_path):
             for fname in os.listdir(dir_path):
@@ -7899,7 +7897,7 @@ def delete_bill_pdfs(user_id, address, property_name, tenant_name, tenant_uid, y
 
 
 def regenerate_bill_documents(user_id, bill_id, old_year=None, old_month=None):
-    """Regenerates Generated Bill & Unpaid Bills PDFs, updates water ledger, and rebuilds tenant ledger."""
+    """Regenerates Generated Bill PDFs, updates water ledger, and rebuilds tenant ledger."""
     conn = sqlite3.connect(get_db_path())
     cur = conn.cursor()
     cur.execute("""
@@ -7940,7 +7938,6 @@ def regenerate_bill_documents(user_id, bill_id, old_year=None, old_month=None):
             log.error(f"Error cleaning up old bill PDFs on month change: {e}")
 
     gen_bill_dir = get_bill_dir(uid, p_addr, p_name, t_name, t_uid, new_year, b_month, "Generated")
-    unpaid_bill_dir = get_bill_dir(uid, p_addr, p_name, t_name, t_uid, new_year, b_month, "Unpaid")
 
     payload = {
         "bill_id": bill_id,
@@ -7981,19 +7978,16 @@ def regenerate_bill_documents(user_id, bill_id, old_year=None, old_month=None):
     ensure_dir(gen_bill_dir)
     generate_bill_pdfs(gen_bill_dir, payload, is_paid=False)
 
-    if (balance_remaining or 0) <= 0.001:
-        if os.path.isdir(unpaid_bill_dir):
-            for fname in os.listdir(unpaid_bill_dir):
-                if (fname.startswith("Bill_") or fname.startswith("Paid_Bill_")) and fname.endswith(".pdf"):
-                    try: os.remove(os.path.join(unpaid_bill_dir, fname))
-                    except Exception: pass
-            try:
-                if not os.listdir(unpaid_bill_dir):
-                    os.rmdir(unpaid_bill_dir)
-            except Exception: pass
-    else:
-        ensure_dir(unpaid_bill_dir)
-        generate_bill_pdfs(unpaid_bill_dir, payload, is_paid=False)
+    legacy_unpaid_dir = os.path.join(os.path.dirname(gen_bill_dir), "Unpaid Bills")
+    if os.path.isdir(legacy_unpaid_dir):
+        for fname in os.listdir(legacy_unpaid_dir):
+            if (fname.startswith("Bill_") or fname.startswith("Paid_Bill_")) and fname.endswith(".pdf"):
+                try: os.remove(os.path.join(legacy_unpaid_dir, fname))
+                except Exception: pass
+        try:
+            if not os.listdir(legacy_unpaid_dir):
+                os.rmdir(legacy_unpaid_dir)
+        except Exception: pass
 
     if (w_meter or "Common") != "Individual":
         try:
@@ -8181,6 +8175,7 @@ def regenerate_receipt_pdfs_for_txn(user_id, txn_id):
             "balance_after": bal_after,
         }
         if linked_bill:
+            payload["linked_bill_id"] = linked_bill
             payload["linked_bill_month"] = b_month_target
             payload["linked_bill_amount"] = bill_total
             payload["linked_bill_remaining"] = bill_rem
@@ -9673,6 +9668,7 @@ class PaymentDialog(GlassDialog):
                 bb = cur.fetchone()
                 conn.close()
                 if bb:
+                    payload["linked_bill_id"] = linked_bill
                     payload["linked_bill_month"] = bb[0]
                     payload["linked_bill_amount"] = bb[1]
                     payload["linked_bill_remaining"] = bb[2]

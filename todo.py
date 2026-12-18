@@ -1137,12 +1137,24 @@ def rebuild_tenant_ledger(user_id, tenant_id):
         row += 1
 
     # 2. Monthly Bills & Linked Payments
+    cumulative_prior_unpaid = 0.0
     for b in bills:
         (bid, b_month, b_date, base_rent,
          eprev, epres, erate, e_total,
          w_total, disc, prev_due, total_payable,
          amt_paid, bal_remaining, settled, remarks,
          common_note, water_note) = b
+
+        raw_prev_due = round(float(prev_due or 0.0), 2)
+        if raw_prev_due > 0.009:
+            eff_prev_due = round(min(raw_prev_due, cumulative_prior_unpaid), 2)
+        else:
+            eff_prev_due = raw_prev_due
+
+        own_charges = round(max(0.0, float(base_rent or 0.0) + float(e_total or 0.0) + float(w_total or 0.0) - float(disc or 0.0)), 2)
+        if own_charges <= 0.009:
+            own_charges = round(max(0.0, float(total_payable or 0.0) - raw_prev_due), 2)
+        eff_total = round(max(0.0, own_charges + eff_prev_due), 2)
 
         date_totals = {}
         for p in payments_by_bill.get(bid, []):
@@ -1170,10 +1182,10 @@ def rebuild_tenant_ledger(user_id, tenant_id):
         ws.cell(row=start_row, column=8,  value=f"=ROUND(F{start_row}*G{start_row}, 2)")
         ws.cell(row=start_row, column=9,  value=round(w_total or 0, 2))
         ws.cell(row=start_row, column=10, value=round(disc or 0, 2))
-        ws.cell(row=start_row, column=11, value=round(prev_due or 0, 2))
+        ws.cell(row=start_row, column=11, value=eff_prev_due)
         ws.cell(row=start_row, column=12, value=f"=ROUND(C{start_row}+H{start_row}+I{start_row}+K{start_row}-J{start_row}, 2)")
 
-        running_balance = round(float(total_payable or 0.0), 2)
+        running_balance = eff_total
         if payment_dates:
             for i, d in enumerate(payment_dates):
                 r = start_row + i
@@ -1192,7 +1204,7 @@ def rebuild_tenant_ledger(user_id, tenant_id):
         else:
             ws.cell(row=start_row, column=13, value=round(0.0, 2)).number_format = '"₹"#,##0.00'
             ws.cell(row=start_row, column=14, value="")
-            ws.cell(row=start_row, column=15, value=round(total_payable, 2)).number_format = '"₹"#,##0.00'
+            ws.cell(row=start_row, column=15, value=round(eff_total, 2)).number_format = '"₹"#,##0.00'
 
         eff_bal = round(float(bal_remaining or 0.0), 2)
         if payment_dates:
@@ -1200,10 +1212,12 @@ def rebuild_tenant_ledger(user_id, tenant_id):
 
         if eff_bal <= 0.009 or (settled in ("closed", "closed_manual", "settled")):
             status_str = "Paid"; status_font = f_paid
-        elif (amt_paid or 0) > 0.009 or (float(total_payable or 0.0) - eff_bal) > 0.009:
+        elif (amt_paid or 0) > 0.009:
             status_str = "Partial"; status_font = f_part
         else:
             status_str = "Unpaid"; status_font = f_unp
+
+        cumulative_prior_unpaid = round(cumulative_prior_unpaid + max(0.0, float(bal_remaining or 0.0)), 2)
         status_cell = ws.cell(row=end_row, column=17, value=status_str)
         status_cell.font = status_font
         status_cell.alignment = XlAlignment(horizontal="center", vertical="center")
@@ -7590,7 +7604,7 @@ def regenerate_paid_bill_pdfs(bill_id):
     conn = sqlite3.connect(get_db_path())
     cur = conn.cursor()
     cur.execute("""
-        SELECT b.user_id, b.billing_month, b.bill_date, b.base_rent,
+        SELECT b.user_id, b.tenant_id, b.billing_month, b.bill_date, b.base_rent,
                b.elec_prev, b.elec_pres, b.elec_rate, b.elec_total,
                b.water_prev, b.water_pres, b.water_rate, b.water_total,
                b.discount_total, b.prev_due, b.total_payable, b.amount_paid,
@@ -7606,7 +7620,7 @@ def regenerate_paid_bill_pdfs(bill_id):
     """, (bill_id,))
     row = cur.fetchone()
     if not row: conn.close(); return
-    (uid, b_month, b_date, base_rent,
+    (uid, b_tenant_id, b_month, b_date, base_rent,
      eprev, epres, erate, e_total,
      wprev, wpres, wrate, w_total,
      discount, prev_due, total_payable, amount_paid,
@@ -7614,7 +7628,23 @@ def regenerate_paid_bill_pdfs(bill_id):
      t_name, t_uid, t_addr, t_occ,
      p_name, p_addr, w_meter, owner_name, owner_phone,
      common_note, water_note) = row
+
+    cur.execute("""SELECT COALESCE(SUM(CASE WHEN balance_remaining > 0.009 THEN balance_remaining ELSE 0 END), 0)
+                   FROM tenant_bills
+                   WHERE tenant_id=? AND (bill_date < ? OR (bill_date = ? AND id < ?))""",
+                (b_tenant_id, b_date, b_date, bill_id))
+    prior_unpaid = round(float(cur.fetchone()[0] or 0.0), 2)
     conn.close()
+
+    raw_prev_due = round(float(prev_due or 0.0), 2)
+    if raw_prev_due > 0.009:
+        eff_prev_due = round(min(raw_prev_due, prior_unpaid), 2)
+    else:
+        eff_prev_due = raw_prev_due
+    own_charges = round(max(0.0, float(base_rent or 0.0) + float(e_total or 0.0) + float(w_total or 0.0) - float(discount or 0.0)), 2)
+    if own_charges <= 0.009:
+        own_charges = round(max(0.0, float(total_payable or 0.0) - raw_prev_due), 2)
+    eff_total_payable = round(max(0.0, own_charges + eff_prev_due), 2)
 
     payments = fetch_bill_payments(bill_id)
     method = payments[-1]["method"] if payments else None
@@ -7635,7 +7665,7 @@ def regenerate_paid_bill_pdfs(bill_id):
         "is_common_water": (w_meter or "Common") != "Individual",
         "discount_total": discount or 0, "discount_reason": "",
         "render_discount_customer": True,
-        "prev_due": prev_due or 0, "total_payable": total_payable, "amount_paid": amount_paid,
+        "prev_due": eff_prev_due, "total_payable": eff_total_payable, "amount_paid": amount_paid,
         "balance_remaining": balance_remaining, "remarks": remarks or "",
         "guests_count": guests or 0,
         "owner_members_snapshot": owner_snapshot or 1,
@@ -7792,7 +7822,13 @@ def recompute_tenant_from_transactions(tenant_id, regen_pdfs=True):
                    FROM tenant_transactions
                    WHERE tenant_id=? AND linked_bill_id IS NOT NULL
                      AND txn_type IN ('payment','advance')""", (tenant_id,))
-    affected_bills = list(dict.fromkeys([r[0] for r in cur.fetchall()] + sorted(unlinked_updated_bills)))
+    linked_affected = [r[0] for r in cur.fetchall()]
+    cur.execute("""SELECT id FROM tenant_bills
+                   WHERE tenant_id=? AND COALESCE(prev_due, 0) > 0.009
+                     AND balance_remaining > 0.009
+                     AND settled_status NOT IN ('closed', 'closed_manual')""", (tenant_id,))
+    carry_affected = [r[0] for r in cur.fetchall()]
+    affected_bills = list(dict.fromkeys(linked_affected + sorted(unlinked_updated_bills) + carry_affected))
     conn.close()
 
     if not regen_pdfs:
